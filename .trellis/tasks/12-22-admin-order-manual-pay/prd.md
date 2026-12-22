@@ -49,13 +49,13 @@ Enable administrators to manually mark an eligible payment order as paid directl
 
 ## Acceptance Criteria
 
-- [ ] `POST /api/v1/admin/payment/orders/:id/manual-pay` transitions `PENDING`, `EXPIRED`, `CANCELLED`, and `FAILED` (both `paid_at == nil` and `paid_at != nil`) balance and subscription orders through `executeFulfillment` to `COMPLETED`, crediting user balance or assigning/extending subscription and accruing affiliate rebates identically to webhook payment success.
-- [ ] Calling manual pay on `PAID`, `RECHARGING`, `COMPLETED`, or any `REFUND_*` order returns `400 INVALID_STATUS` with no mutation; concurrent status races return `409 CONFLICT`.
-- [ ] Manual payment does not fabricate `payment_trade_no`, does not overwrite an existing `paid_at` on already-paid `FAILED` orders, and writes non-colliding `payment_audit_logs` entries (`ORDER_PAID` / `ORDER_RECOVERED` / `ORDER_MANUAL_PAID`) with admin operator and optional reason.
-- [ ] A late webhook callback arriving after manual payment completion is an idempotent no-op and does not double-credit balance or double-extend subscription.
-- [ ] Scoped admin keys without `payment.manual_pay` receive `403` on `POST /api/v1/admin/payment/orders/:id/manual-pay`; keys explicitly granted `payment.manual_pay` are allowed; `payment.fulfill` does not implicitly grant manual pay.
-- [ ] Admin Orders list renders the "手工支付" / "Manual Pay" button for `PENDING`, `EXPIRED`, `CANCELLED`, and `FAILED` orders, opens a confirmation dialog showing order details + optional reason input, guards against double clicks, and refreshes the list after completion or failure.
-- [ ] Backend unit tests, scoped-permission route tests, frontend Vitest tests (including `localeKeyCompleteness.spec.ts`), frontend `typecheck`, and `lint:check` all pass.
+- [x] `POST /api/v1/admin/payment/orders/:id/manual-pay` transitions `PENDING`, `EXPIRED`, `CANCELLED`, and `FAILED` (both `paid_at == nil` and `paid_at != nil`) balance and subscription orders through `executeFulfillment` to `COMPLETED`, crediting user balance or assigning/extending subscription and accruing affiliate rebates identically to webhook payment success.
+- [x] Calling manual pay on `PAID`, `RECHARGING`, `COMPLETED`, or any `REFUND_*` order returns `400 INVALID_STATUS` with no mutation; concurrent status races return `409 CONFLICT`.
+- [x] Manual payment does not fabricate `payment_trade_no`, does not overwrite an existing `paid_at` on already-paid `FAILED` orders, and writes non-colliding `payment_audit_logs` entries (`ORDER_PAID` / `ORDER_RECOVERED` / `ORDER_MANUAL_PAID`) with admin operator and optional reason.
+- [x] A late webhook callback arriving after manual payment completion is an idempotent no-op and does not double-credit balance or double-extend subscription.
+- [x] Scoped admin keys without `payment.manual_pay` receive `403` on `POST /api/v1/admin/payment/orders/:id/manual-pay`; keys explicitly granted `payment.manual_pay` are allowed; `payment.fulfill` does not implicitly grant manual pay.
+- [x] Admin Orders list renders the "手工支付" / "Manual Pay" button for `PENDING`, `EXPIRED`, `CANCELLED`, and `FAILED` orders, opens a confirmation dialog showing order details + optional reason input, guards against double clicks, and refreshes the list after completion or failure.
+- [x] Backend unit tests, scoped-permission route tests, frontend Vitest tests (including `localeKeyCompleteness.spec.ts`), frontend `typecheck`, and `lint:check` all pass.
 
 ## Out of Scope
 

@@ -26,6 +26,10 @@
               <Icon name="eye" size="sm" />
               {{ t('common.view') }}
             </button>
+            <button v-if="canManualPay(row.status)" @click="openManualPayDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-900/20">
+              <Icon name="check" size="sm" />
+              {{ t('payment.admin.manualPay') }}
+            </button>
             <button v-if="row.status === 'PENDING'" @click="handleCancelOrder(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-yellow-600 hover:bg-yellow-50 dark:text-yellow-400 dark:hover:bg-yellow-900/20">
               <Icon name="x" size="sm" />
               {{ t('payment.orders.cancel') }}
@@ -112,6 +116,93 @@
     </BaseDialog>
 
     <AdminRefundDialog :show="showRefundDialog" :order="selectedOrder" :submitting="refundSubmitting" :require-force="refundRequireForce" :warning="refundWarning" @confirm="handleRefund" @cancel="closeRefundDialog" />
+
+    <!-- Manual Pay Confirmation Dialog -->
+    <BaseDialog
+      :show="showManualPayDialog"
+      :title="t('payment.admin.manualPayTitle')"
+      width="normal"
+      :close-on-escape="!manualPaySubmitting"
+      :show-close-button="!manualPaySubmitting"
+      @close="closeManualPayDialog"
+    >
+      <form v-if="manualPayOrder" id="manual-pay-form" @submit.prevent="handleManualPay" class="space-y-4">
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          {{ t('payment.admin.manualPayConfirmHint') }}
+        </p>
+
+        <div
+          v-if="manualPayOrder.status !== 'PENDING'"
+          class="rounded-lg bg-amber-50 p-3 text-sm text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+        >
+          {{ t('payment.admin.manualPayRecoveryNotice') }}
+        </div>
+
+        <div class="space-y-1.5 rounded-lg bg-gray-50 p-3 text-sm dark:bg-dark-700">
+          <div class="flex justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.orderId') }}</span>
+            <span class="font-mono text-gray-900 dark:text-white">#{{ manualPayOrder.id }}</span>
+          </div>
+          <div class="flex justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.orderNo') }}</span>
+            <span class="break-all text-right font-medium text-gray-900 dark:text-white">{{ manualPayOrder.out_trade_no }}</span>
+          </div>
+          <div class="flex justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.admin.colUser') }}</span>
+            <span class="text-right text-gray-900 dark:text-white">{{ manualPayOrder.user_email || manualPayOrder.user_name || '#' + manualPayOrder.user_id }}</span>
+          </div>
+          <div class="flex justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.admin.orderType') }}</span>
+            <span class="text-gray-900 dark:text-white">{{ manualPayOrder.order_type === 'subscription' ? t('payment.admin.subscriptionOrder') : t('payment.admin.balanceOrder') }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.status') }}</span>
+            <OrderStatusBadge :status="manualPayOrder.status" />
+          </div>
+          <div class="flex justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.payAmount') }}</span>
+            <span class="font-medium text-gray-900 dark:text-white">{{ paymentAmountSymbol(manualPayOrder) }}{{ manualPayOrder.pay_amount.toFixed(2) }}</span>
+          </div>
+          <div class="flex justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.creditedAmount') }}</span>
+            <span class="font-medium text-gray-900 dark:text-white">{{ creditedAmountSymbol }}{{ manualPayOrder.amount.toFixed(2) }}</span>
+          </div>
+          <div v-if="(manualPayOrder.bonus_amount ?? 0) > 0" class="flex justify-between gap-4">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.bonusAmount') }}</span>
+            <span class="font-medium text-amber-600 dark:text-amber-400">{{ creditedAmountSymbol }}{{ (manualPayOrder.bonus_amount ?? 0).toFixed(2) }}</span>
+          </div>
+        </div>
+
+        <div>
+          <label for="manual-pay-reason" class="input-label">{{ t('payment.admin.manualPayReason') }}</label>
+          <textarea
+            id="manual-pay-reason"
+            v-model="manualPayReason"
+            rows="3"
+            maxlength="500"
+            :disabled="manualPaySubmitting"
+            class="input"
+            :placeholder="t('payment.admin.manualPayReasonPlaceholder')"
+          ></textarea>
+        </div>
+      </form>
+
+      <template #footer>
+        <div class="flex justify-end gap-3">
+          <button type="button" :disabled="manualPaySubmitting" @click="closeManualPayDialog" class="btn btn-secondary">
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="submit"
+            form="manual-pay-form"
+            :disabled="manualPaySubmitting"
+            class="rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-offset-2 disabled:opacity-50 dark:focus:ring-offset-dark-800"
+          >
+            {{ manualPaySubmitting ? t('common.processing') : t('payment.admin.confirmManualPay') }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
   </AppLayout>
 </template>
 
@@ -121,7 +212,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminPaymentAPI } from '@/api/admin/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
-import { formatOrderDateTime } from '@/components/payment/orderUtils'
+import { canManualPay, formatOrderDateTime } from '@/components/payment/orderUtils'
 import type { PaymentOrder } from '@/types/payment'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -156,6 +247,10 @@ const refundSubmitting = ref(false)
 const refundRequireForce = ref(false)
 const refundWarning = ref('')
 const refundQueryingIds = ref(new Set<number>())
+const showManualPayDialog = ref(false)
+const manualPayOrder = ref<PaymentOrder | null>(null)
+const manualPayReason = ref('')
+const manualPaySubmitting = ref(false)
 const orderAuditLogs = ref<AuditLog[]>([])
 const creditedAmountSymbol = currencySymbol('USD')
 
@@ -235,6 +330,41 @@ async function handleCancelOrder(order: PaymentOrder) {
 async function handleRetryOrder(order: PaymentOrder) {
   try { await adminPaymentAPI.retryRecharge(order.id); appStore.showSuccess(t('payment.admin.retrySuccess')); loadOrders() }
   catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
+}
+
+function openManualPayDialog(order: PaymentOrder) {
+  manualPayOrder.value = order
+  manualPayReason.value = ''
+  showManualPayDialog.value = true
+}
+
+function closeManualPayDialog() {
+  if (manualPaySubmitting.value) return
+  showManualPayDialog.value = false
+  manualPayOrder.value = null
+  manualPayReason.value = ''
+}
+
+async function handleManualPay() {
+  if (!manualPayOrder.value || manualPaySubmitting.value) return
+  manualPaySubmitting.value = true
+  try {
+    const reason = manualPayReason.value.trim()
+    await adminPaymentAPI.manualPayOrder(
+      manualPayOrder.value.id,
+      reason ? { reason } : undefined,
+    )
+    appStore.showSuccess(t('payment.admin.manualPaySuccess'))
+    showManualPayDialog.value = false
+    manualPayOrder.value = null
+    manualPayReason.value = ''
+    await loadOrders()
+  } catch (err: unknown) {
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+    await loadOrders()
+  } finally {
+    manualPaySubmitting.value = false
+  }
 }
 
 function openRefundDialog(order: PaymentOrder) {

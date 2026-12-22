@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"entgo.io/ent/dialect"
 
@@ -933,4 +934,168 @@ func (s *PaymentService) RetryFulfillment(ctx context.Context, oid int64) error 
 	}
 	s.writeAuditLog(ctx, oid, "RECHARGE_RETRY", "admin", map[string]any{"detail": "admin manual retry"})
 	return s.executeFulfillment(ctx, oid)
+}
+
+// MaxAdminManualPayReasonLength is the maximum rune length accepted for an
+// admin manual payment remark.
+const MaxAdminManualPayReasonLength = 500
+
+// AdminManualPayInput carries metadata for an admin-initiated manual payment.
+type AdminManualPayInput struct {
+	Operator string
+	Reason   string
+}
+
+// AdminManualPayOrder marks an eligible payment order as PAID and runs the
+// standard fulfillment pipeline (balance credit or subscription assignment,
+// affiliate rebate, COMPLETED transition, audit logs, and async email).
+func (s *PaymentService) AdminManualPayOrder(ctx context.Context, orderID int64, input AdminManualPayInput) (*dbent.PaymentOrder, error) {
+	o, err := s.entClient.PaymentOrder.Get(ctx, orderID)
+	if err != nil {
+		if dbent.IsNotFound(err) {
+			return nil, infraerrors.NotFound("NOT_FOUND", "order not found")
+		}
+		return nil, fmt.Errorf("get order: %w", err)
+	}
+
+	switch o.Status {
+	case OrderStatusPending, OrderStatusExpired, OrderStatusCancelled, OrderStatusFailed:
+	default:
+		return nil, infraerrors.BadRequest("INVALID_STATUS", "order cannot be manually marked as paid in current status")
+	}
+
+	if o.PaidAt != nil && o.Status != OrderStatusFailed {
+		return nil, infraerrors.BadRequest("INVALID_STATUS", "order is already paid")
+	}
+
+	if !isSupportedPaymentOrderType(o.OrderType) {
+		return nil, infraerrors.BadRequest("INVALID_ORDER_TYPE", "unsupported order type")
+	}
+	if o.OrderType == payment.OrderTypeSubscription && (o.SubscriptionGroupID == nil || o.SubscriptionDays == nil) {
+		return nil, infraerrors.BadRequest("INVALID_STATUS", "missing subscription info")
+	}
+
+	operator := strings.TrimSpace(input.Operator)
+	if operator == "" {
+		operator = "admin"
+	}
+	reason := strings.TrimSpace(input.Reason)
+	if utf8.RuneCountInString(reason) > MaxAdminManualPayReasonLength {
+		return nil, infraerrors.BadRequest("INVALID_INPUT", "reason must be at most 500 characters")
+	}
+
+	previousStatus := o.Status
+	wasAlreadyPaid := o.PaidAt != nil
+
+	if !wasAlreadyPaid {
+		now := time.Now()
+		updated, updateErr := s.entClient.PaymentOrder.Update().
+			Where(
+				paymentorder.IDEQ(o.ID),
+				paymentorder.StatusIn(OrderStatusPending, OrderStatusExpired, OrderStatusCancelled, OrderStatusFailed),
+				paymentorder.PaidAtIsNil(),
+			).
+			SetStatus(OrderStatusPaid).
+			SetPaidAt(now).
+			ClearFailedAt().
+			ClearFailedReason().
+			Save(ctx)
+		if updateErr != nil {
+			return nil, fmt.Errorf("manual pay update to PAID: %w", updateErr)
+		}
+		if updated == 0 {
+			return nil, infraerrors.Conflict("CONFLICT", "order status changed")
+		}
+	} else {
+		updated, updateErr := s.entClient.PaymentOrder.Update().
+			Where(
+				paymentorder.IDEQ(o.ID),
+				paymentorder.StatusEQ(OrderStatusFailed),
+				paymentorder.PaidAtNotNil(),
+			).
+			SetStatus(OrderStatusPaid).
+			ClearFailedAt().
+			ClearFailedReason().
+			Save(ctx)
+		if updateErr != nil {
+			return nil, fmt.Errorf("manual pay recover FAILED to PAID: %w", updateErr)
+		}
+		if updated == 0 {
+			return nil, infraerrors.Conflict("CONFLICT", "order status changed")
+		}
+	}
+
+	slog.Info("order manually marked as paid by admin",
+		"orderID", o.ID,
+		"operator", operator,
+		"previousStatus", previousStatus,
+		"alreadyPaid", wasAlreadyPaid,
+		"orderType", o.OrderType,
+		"payAmount", o.PayAmount,
+	)
+
+	detail := map[string]any{
+		"manual":          true,
+		"previous_status": previousStatus,
+		"paidAmount":      o.PayAmount,
+	}
+	if o.PaymentTradeNo != "" {
+		detail["tradeNo"] = o.PaymentTradeNo
+	}
+	if reason != "" {
+		detail["reason"] = reason
+	}
+
+	if !wasAlreadyPaid {
+		if previousStatus != OrderStatusPending && !s.hasAuditLog(ctx, o.ID, "ORDER_RECOVERED") {
+			recoverReason := reason
+			if recoverReason == "" {
+				recoverReason = "admin manual payment after order " + previousStatus
+			}
+			recoverDetail := map[string]any{
+				"manual":          true,
+				"previous_status": previousStatus,
+				"paidAmount":      o.PayAmount,
+				"reason":          recoverReason,
+			}
+			if o.PaymentTradeNo != "" {
+				recoverDetail["tradeNo"] = o.PaymentTradeNo
+			}
+			s.writeAuditLog(ctx, o.ID, "ORDER_RECOVERED", operator, recoverDetail)
+		}
+		if !s.hasAuditLog(ctx, o.ID, "ORDER_PAID") {
+			s.writeAuditLog(ctx, o.ID, "ORDER_PAID", operator, detail)
+		} else if !s.hasAuditLog(ctx, o.ID, "ORDER_MANUAL_PAID") {
+			s.writeAuditLog(ctx, o.ID, "ORDER_MANUAL_PAID", operator, detail)
+		} else {
+			slog.Info("admin manual pay skipped duplicate audit log",
+				"orderID", o.ID,
+				"operator", operator,
+				"previousStatus", previousStatus,
+			)
+		}
+	} else {
+		detail["already_paid"] = true
+		if !s.hasAuditLog(ctx, o.ID, "ORDER_MANUAL_PAID") {
+			s.writeAuditLog(ctx, o.ID, "ORDER_MANUAL_PAID", operator, detail)
+		} else if !s.hasAuditLog(ctx, o.ID, "ORDER_PAID") {
+			s.writeAuditLog(ctx, o.ID, "ORDER_PAID", operator, detail)
+		} else {
+			slog.Info("admin manual pay retry skipped duplicate audit log",
+				"orderID", o.ID,
+				"operator", operator,
+				"previousStatus", previousStatus,
+			)
+		}
+	}
+
+	if err := s.executeFulfillment(ctx, o.ID); err != nil {
+		return nil, err
+	}
+
+	reloaded, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
+	if err != nil {
+		return nil, fmt.Errorf("reload order after manual pay: %w", err)
+	}
+	return reloaded, nil
 }

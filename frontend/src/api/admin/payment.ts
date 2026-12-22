@@ -61,6 +61,15 @@ export interface RefundResult {
   subscription_days_deducted?: number
 }
 
+export interface ManualPayOrderRequest {
+  reason?: string
+}
+
+export interface ManualPayOrderResponse {
+  message: string
+  order?: PaymentOrder
+}
+
 export const adminPaymentAPI = {
   // ==================== Config ====================
 
@@ -113,6 +122,11 @@ export const adminPaymentAPI = {
   /** Retry recharge for a failed order */
   retryRecharge(id: number) {
     return apiClient.post(`/admin/payment/orders/${id}/retry`)
+  },
+
+  /** Manually mark an eligible order as paid and trigger fulfillment */
+  manualPayOrder(id: number, data?: ManualPayOrderRequest) {
+    return apiClient.post<ManualPayOrderResponse>(`/admin/payment/orders/${id}/manual-pay`, data ?? {})
   },
 
   /** Process a refund */

@@ -142,3 +142,37 @@ func TestScopedAdminGroupModelsAreExplicitAndScoped(t *testing.T) {
 	require.False(t, RouteAllowed(p, "DELETE", "/api/v1/admin/groups/:id"))
 	require.Error(t, ValidatePolicy(Policy{GlobalPermissions: []string{"groups.models.write"}}))
 }
+
+func TestScopedAdminPaymentManualPayPermissionIsIsolated(t *testing.T) {
+	const manualPayPath = "/api/v1/admin/payment/orders/:id/manual-pay"
+
+	found := false
+	for _, perm := range PermissionCatalog() {
+		if perm.ID == "payment.manual_pay" {
+			found = true
+			require.Equal(t, "global", perm.Scope)
+		}
+	}
+	require.True(t, found, "payment.manual_pay must be registered in PermissionCatalog")
+
+	// Default-deny and sibling payment permissions must never grant manual pay.
+	for _, policy := range []Policy{
+		{},
+		{GlobalPermissions: []string{"payment.read"}},
+		{GlobalPermissions: []string{"payment.cancel"}},
+		{GlobalPermissions: []string{"payment.fulfill"}},
+		{GlobalPermissions: []string{"payment.refund"}},
+		{GlobalPermissions: []string{"payment.read", "payment.cancel", "payment.fulfill", "payment.refund"}},
+	} {
+		require.NoError(t, ValidatePolicy(policy))
+		require.False(t, RouteAllowed(policy, "POST", manualPayPath))
+	}
+
+	manualOnly := Policy{GlobalPermissions: []string{"payment.manual_pay"}}
+	require.NoError(t, ValidatePolicy(manualOnly))
+	require.True(t, RouteAllowed(manualOnly, "POST", manualPayPath))
+	require.False(t, RouteAllowed(manualOnly, "GET", "/api/v1/admin/payment/orders"))
+	require.False(t, RouteAllowed(manualOnly, "POST", "/api/v1/admin/payment/orders/:id/retry"))
+	require.False(t, RouteAllowed(manualOnly, "POST", "/api/v1/admin/payment/orders/:id/cancel"))
+	require.False(t, RouteAllowed(manualOnly, "POST", "/api/v1/admin/payment/orders/:id/refund"))
+}

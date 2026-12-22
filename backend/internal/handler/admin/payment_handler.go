@@ -1,11 +1,18 @@
 package admin
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -114,6 +121,53 @@ func (h *PaymentHandler) RetryFulfillment(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"message": "fulfillment retried"})
+}
+
+// AdminManualPayOrderRequest is the optional request body for admin manual payment.
+type AdminManualPayOrderRequest struct {
+	Reason string `json:"reason"`
+}
+
+// ManualPayOrder marks an eligible order as paid and executes standard fulfillment.
+// POST /api/v1/admin/payment/orders/:id/manual-pay
+func (h *PaymentHandler) ManualPayOrder(c *gin.Context) {
+	orderID, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+
+	var req AdminManualPayOrderRequest
+	if c.Request != nil && c.Request.Body != nil {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			response.BadRequest(c, "Invalid request: "+err.Error())
+			return
+		}
+	}
+
+	reason := strings.TrimSpace(req.Reason)
+	if utf8.RuneCountInString(reason) > service.MaxAdminManualPayReasonLength {
+		response.ErrorFrom(c, infraerrors.BadRequest("INVALID_INPUT", "reason must be at most 500 characters"))
+		return
+	}
+
+	operator := "admin"
+	if subject, ok := middleware.GetAuthSubjectFromContext(c); ok && subject.UserID > 0 {
+		operator = fmt.Sprintf("admin:%d", subject.UserID)
+	}
+
+	order, err := h.paymentService.AdminManualPayOrder(c.Request.Context(), orderID, service.AdminManualPayInput{
+		Operator: operator,
+		Reason:   reason,
+	})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, gin.H{
+		"message": "manual payment completed",
+		"order":   sanitizeAdminPaymentOrderForResponse(order),
+	})
 }
 
 type AdminPaymentOrderResult struct {

@@ -234,6 +234,10 @@ export default {
       "label": "Retry payment order fulfillment",
       "category": "Finance"
     },
+    "payment_dmanual_upay": {
+      "label": "Manually mark payment orders as paid and fulfill",
+      "category": "Finance"
+    },
     "payment_drefund": {
       "label": "Issue refunds and confirm refund results",
       "category": "Finance"

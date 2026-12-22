@@ -52,3 +52,55 @@ func TestScopedAdminPaymentWritesUseHeavyRateLimitWithAdminExemption(t *testing.
 		}
 	}
 }
+
+func TestScopedAdminPaymentManualPayRouteAuthorization(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	settings := service.NewSettingService(&scopedPaymentRateSettings{}, nil)
+	settings.SetScopedAdminKeyRepository(&scopedRouteKeys{})
+
+	// scopedRouteKeys stores a single active key, so test each scoped policy in turn.
+	fulfillKey, _, err := settings.CreateScopedAdminKey(context.Background(), service.ScopedAdminKeyInput{
+		Name:    "仅履约重试",
+		Enabled: true,
+		Policy:  adminaccess.Policy{GlobalPermissions: []string{"payment.fulfill"}},
+	}, 9)
+	require.NoError(t, err)
+
+	auth := middleware.NewAdminAuthMiddleware(nil, service.NewUserService(&scopedRouteUsers{}, nil, nil, nil), settings, nil)
+	r := gin.New()
+	RegisterPaymentRoutes(
+		r.Group("/api/v1"),
+		&handler.PaymentHandler{},
+		&handler.PaymentWebhookHandler{},
+		&adminhandler.PaymentHandler{},
+		middleware.JWTAuthMiddleware(func(c *gin.Context) { c.Next() }),
+		auth,
+		middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }),
+		nil,
+		middleware.NewPanelRateLimiter(client, settings),
+		client,
+	)
+
+	// payment.fulfill must not grant manual-pay access.
+	deniedReq := httptest.NewRequest("POST", "/api/v1/admin/payment/orders/invalid/manual-pay", nil)
+	deniedReq.Header.Set("x-api-key", fulfillKey)
+	deniedW := httptest.NewRecorder()
+	r.ServeHTTP(deniedW, deniedReq)
+	require.Equal(t, 403, deniedW.Code, deniedW.Body.String())
+
+	// payment.manual_pay passes authz and reaches handler param validation (400).
+	manualPayKey, _, err := settings.CreateScopedAdminKey(context.Background(), service.ScopedAdminKeyInput{
+		Name:    "手工支付",
+		Enabled: true,
+		Policy:  adminaccess.Policy{GlobalPermissions: []string{"payment.manual_pay"}},
+	}, 9)
+	require.NoError(t, err)
+	allowedReq := httptest.NewRequest("POST", "/api/v1/admin/payment/orders/invalid/manual-pay", nil)
+	allowedReq.Header.Set("x-api-key", manualPayKey)
+	allowedW := httptest.NewRecorder()
+	r.ServeHTTP(allowedW, allowedReq)
+	require.Equal(t, 400, allowedW.Code, allowedW.Body.String())
+}

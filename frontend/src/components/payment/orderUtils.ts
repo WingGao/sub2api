@@ -20,6 +20,7 @@ const STATUS_BADGE_MAP: Record<string, string> = {
 }
 
 const REFUNDABLE_STATUSES = ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUND_REQUESTED', 'REFUND_FAILED']
+const MANUAL_PAYABLE_STATUSES = ['PENDING', 'EXPIRED', 'CANCELLED', 'FAILED']
 
 export function statusBadgeClass(status: string): string {
   return STATUS_BADGE_MAP[status] || 'badge-secondary'
@@ -27,6 +28,10 @@ export function statusBadgeClass(status: string): string {
 
 export function canRefund(status: string): boolean {
   return REFUNDABLE_STATUSES.includes(status)
+}
+
+export function canManualPay(status: string): boolean {
+  return MANUAL_PAYABLE_STATUSES.includes(status)
 }
 
 export function formatOrderDateTime(dateStr: string): string {

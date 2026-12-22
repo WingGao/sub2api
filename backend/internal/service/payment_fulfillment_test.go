@@ -4,13 +4,16 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/hook"
 	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -1335,4 +1338,545 @@ func TestPaymentNotificationRecoversOrderPaidLongAfterExpiry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OrderStatusCompleted, reloaded.Status)
 	require.Equal(t, "easypay-late-trade", reloaded.PaymentTradeNo)
+}
+
+func createManualPayBalanceOrder(
+	t *testing.T,
+	ctx context.Context,
+	client *dbent.Client,
+	status string,
+	paidAt *time.Time,
+	tradeNo string,
+) (*dbent.User, *dbent.PaymentOrder) {
+	t.Helper()
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	user, err := client.User.Create().
+		SetEmail("manual-pay-" + suffix + "@example.com").
+		SetPasswordHash("hash").
+		SetUsername("manual-pay-user-" + suffix).
+		Save(ctx)
+	require.NoError(t, err)
+
+	create := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("PAY-MANUAL-" + suffix).
+		SetOutTradeNo("sub2_manual_" + suffix).
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo(tradeNo).
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(status).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com")
+	if paidAt != nil {
+		create = create.SetPaidAt(*paidAt)
+	}
+	order, err := create.Save(ctx)
+	require.NoError(t, err)
+	return user, order
+}
+
+func parseAuditDetailJSON(t *testing.T, raw string) map[string]any {
+	t.Helper()
+	var out map[string]any
+	require.NoError(t, json.Unmarshal([]byte(raw), &out))
+	return out
+}
+
+func TestAdminManualPayPendingBalanceOrderWithBonusAndRebate(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+
+	user, order := createManualPayBalanceOrder(t, ctx, client, OrderStatusPending, nil, "")
+	order, err := client.PaymentOrder.UpdateOneID(order.ID).
+		SetAmount(120).
+		SetBonusAmount(20).
+		SetPayAmount(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	credited := 0.0
+	userRepo := &mockUserRepo{getByIDUser: &User{ID: user.ID, Balance: 0}}
+	userRepo.updateBalanceFn = func(_ context.Context, id int64, amount float64) error {
+		require.Equal(t, user.ID, id)
+		credited += amount
+		return nil
+	}
+	redeemRepo := &paymentFulfillmentRedeemRepo{}
+	redeemService := NewRedeemService(redeemRepo, userRepo, nil, &paymentFulfillmentRedeemCacheStub{}, nil, client, nil, nil)
+
+	inviterID := int64(8001)
+	affiliateRepo := &paymentFulfillmentAffiliateRepoStub{
+		inviteeSummary: &AffiliateSummary{
+			UserID:    user.ID,
+			AffCode:   "INVITEE",
+			InviterID: &inviterID,
+			CreatedAt: time.Now().Add(-24 * time.Hour),
+		},
+		inviterSummary: &AffiliateSummary{
+			UserID:    inviterID,
+			AffCode:   "INVITER",
+			CreatedAt: time.Now().Add(-48 * time.Hour),
+		},
+	}
+	settingSvc := NewSettingService(&paymentFulfillmentSettingRepoStub{values: map[string]string{
+		SettingKeyAffiliateEnabled:           "true",
+		SettingKeyAffiliateRebateRate:        "10",
+		SettingKeyAffiliateRebateFreezeHours: "0",
+	}}, nil)
+
+	svc := &PaymentService{
+		entClient:        client,
+		redeemService:    redeemService,
+		userRepo:         userRepo,
+		affiliateService: NewAffiliateService(affiliateRepo, settingSvc, nil, nil),
+	}
+
+	got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{
+		Operator: "admin:7",
+		Reason:   "  offline bank transfer verified  ",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, OrderStatusCompleted, got.Status)
+	require.NotNil(t, got.PaidAt)
+	require.NotNil(t, got.CompletedAt)
+	require.Empty(t, got.PaymentTradeNo, "manual pay must not fabricate payment_trade_no")
+	require.InDelta(t, 100.0, got.PayAmount, 1e-8)
+	require.InDelta(t, 120.0, credited, 1e-8)
+	require.Len(t, affiliateRepo.accrueCalls, 1)
+	require.InDelta(t, 10.0, affiliateRepo.accrueCalls[0].amount, 1e-8)
+
+	logs, err := svc.GetOrderAuditLogs(ctx, order.ID)
+	require.NoError(t, err)
+	byAction := make(map[string]*dbent.PaymentAuditLog, len(logs))
+	for _, l := range logs {
+		byAction[l.Action] = l
+	}
+	require.NotContains(t, byAction, "ORDER_RECOVERED")
+	paidLog := byAction["ORDER_PAID"]
+	require.NotNil(t, paidLog)
+	require.Equal(t, "admin:7", paidLog.Operator)
+	detail := parseAuditDetailJSON(t, paidLog.Detail)
+	require.Equal(t, true, detail["manual"])
+	require.Equal(t, OrderStatusPending, detail["previous_status"])
+	require.Equal(t, "offline bank transfer verified", detail["reason"])
+	require.Equal(t, float64(100), detail["paidAmount"])
+	require.Contains(t, byAction, "RECHARGE_SUCCESS")
+	require.Contains(t, byAction, "AFFILIATE_REBATE_APPLIED")
+}
+
+func TestAdminManualPayPendingSubscriptionOrder(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+
+	order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusPending, time.Now())
+	order, err := client.PaymentOrder.UpdateOneID(order.ID).
+		ClearPaidAt().
+		SetPaymentTradeNo("").
+		Save(ctx)
+	require.NoError(t, err)
+
+	subRepo := newSubscriptionUserSubRepoStub()
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 7, Status: payment.EntityStatusActive, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	svc := &PaymentService{
+		entClient:       client,
+		groupRepo:       groupRepo,
+		subscriptionSvc: NewSubscriptionService(groupRepo, subRepo, nil, nil, nil),
+	}
+
+	got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{})
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, got.Status)
+	require.NotNil(t, got.PaidAt)
+	require.NotNil(t, got.CompletedAt)
+	require.Empty(t, got.PaymentTradeNo)
+	require.Equal(t, 1, subRepo.createCalls)
+
+	logs, err := svc.GetOrderAuditLogs(ctx, order.ID)
+	require.NoError(t, err)
+	byAction := make(map[string]*dbent.PaymentAuditLog, len(logs))
+	for _, l := range logs {
+		byAction[l.Action] = l
+	}
+	require.NotNil(t, byAction["ORDER_PAID"])
+	require.Equal(t, "admin", byAction["ORDER_PAID"].Operator)
+	require.Contains(t, byAction, "SUBSCRIPTION_ASSIGNED")
+	require.Contains(t, byAction, "SUBSCRIPTION_SUCCESS")
+}
+
+func TestAdminManualPayRecoversExpiredCancelledAndUnpaidFailedOrders(t *testing.T) {
+	for _, status := range []string{OrderStatusExpired, OrderStatusCancelled, OrderStatusFailed} {
+		t.Run(status, func(t *testing.T) {
+			ctx := context.Background()
+			client := newPaymentConfigServiceTestClient(t)
+			ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+
+			user, order := createManualPayBalanceOrder(t, ctx, client, status, nil, "")
+			if status == OrderStatusFailed {
+				order, err := client.PaymentOrder.UpdateOneID(order.ID).
+					SetFailedAt(time.Now().Add(-time.Minute)).
+					SetFailedReason("provider create failed").
+					Save(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, order.FailedAt)
+			}
+
+			credited := 0.0
+			userRepo := &mockUserRepo{getByIDUser: &User{ID: user.ID, Balance: 0}}
+			userRepo.updateBalanceFn = func(_ context.Context, _ int64, amount float64) error {
+				credited += amount
+				return nil
+			}
+			redeemService := NewRedeemService(&paymentFulfillmentRedeemRepo{}, userRepo, nil, &paymentFulfillmentRedeemCacheStub{}, nil, client, nil, nil)
+			svc := &PaymentService{entClient: client, redeemService: redeemService, userRepo: userRepo}
+
+			got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{
+				Operator: "admin:9",
+				Reason:   "confirmed transfer",
+			})
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusCompleted, got.Status)
+			require.NotNil(t, got.PaidAt)
+			require.Nil(t, got.FailedAt)
+			require.Nil(t, got.FailedReason)
+			require.Empty(t, got.PaymentTradeNo)
+			require.InDelta(t, order.Amount, credited, 1e-8)
+
+			logs, err := svc.GetOrderAuditLogs(ctx, order.ID)
+			require.NoError(t, err)
+			byAction := make(map[string]*dbent.PaymentAuditLog, len(logs))
+			for _, l := range logs {
+				byAction[l.Action] = l
+			}
+			recovered := byAction["ORDER_RECOVERED"]
+			require.NotNil(t, recovered)
+			require.Equal(t, "admin:9", recovered.Operator)
+			recDetail := parseAuditDetailJSON(t, recovered.Detail)
+			require.Equal(t, true, recDetail["manual"])
+			require.Equal(t, status, recDetail["previous_status"])
+			require.Equal(t, "confirmed transfer", recDetail["reason"])
+
+			paidLog := byAction["ORDER_PAID"]
+			require.NotNil(t, paidLog)
+			require.Equal(t, "admin:9", paidLog.Operator)
+			paidDetail := parseAuditDetailJSON(t, paidLog.Detail)
+			require.Equal(t, status, paidDetail["previous_status"])
+		})
+	}
+}
+
+func TestAdminManualPayFailedOrderAlreadyPaidPreservesPaidAtAndIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+
+	origPaidAt := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	user, order := createManualPayBalanceOrder(t, ctx, client, OrderStatusFailed, &origPaidAt, "upstream-trade-existing")
+	order, err := client.PaymentOrder.UpdateOneID(order.ID).
+		SetFailedAt(time.Now().Add(-time.Hour)).
+		SetFailedReason("transient redeem error").
+		Save(ctx)
+	require.NoError(t, err)
+
+	// Existing ORDER_PAID row from the original payment confirmation.
+	_, err = client.PaymentAuditLog.Create().
+		SetOrderID(strconv.FormatInt(order.ID, 10)).
+		SetAction("ORDER_PAID").
+		SetDetail(`{"paidAmount":100}`).
+		SetOperator("alipay").
+		Save(ctx)
+	require.NoError(t, err)
+
+	// Redeem code was already redeemed before a crash — must not double-credit.
+	usedBy := user.ID
+	redeemRepo := &redeemCodeRepoStub{codesByCode: map[string]*RedeemCode{
+		order.RechargeCode: {
+			ID:     201,
+			Code:   order.RechargeCode,
+			Type:   RedeemTypeBalance,
+			Value:  order.Amount,
+			Status: StatusUsed,
+			UsedBy: &usedBy,
+		},
+	}}
+	svc := &PaymentService{
+		entClient:     client,
+		redeemService: &RedeemService{redeemRepo: redeemRepo},
+	}
+
+	got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{
+		Operator: "admin:11",
+		Reason:   "recover stuck failed order",
+	})
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, got.Status)
+	require.NotNil(t, got.PaidAt)
+	require.True(t, got.PaidAt.UTC().Truncate(time.Second).Equal(origPaidAt), "must preserve original paid_at")
+	require.Nil(t, got.FailedAt)
+	require.Nil(t, got.FailedReason)
+	require.Equal(t, "upstream-trade-existing", got.PaymentTradeNo)
+	require.Empty(t, redeemRepo.useCalls, "already-redeemed order must not double-credit")
+
+	logs, err := svc.GetOrderAuditLogs(ctx, order.ID)
+	require.NoError(t, err)
+	byAction := make(map[string]*dbent.PaymentAuditLog, len(logs))
+	for _, l := range logs {
+		byAction[l.Action] = l
+	}
+	manualLog := byAction["ORDER_MANUAL_PAID"]
+	require.NotNil(t, manualLog)
+	require.Equal(t, "admin:11", manualLog.Operator)
+	detail := parseAuditDetailJSON(t, manualLog.Detail)
+	require.Equal(t, true, detail["manual"])
+	require.Equal(t, true, detail["already_paid"])
+	require.Equal(t, OrderStatusFailed, detail["previous_status"])
+	require.Equal(t, "recover stuck failed order", detail["reason"])
+	require.Equal(t, "upstream-trade-existing", detail["tradeNo"])
+}
+
+func TestAdminManualPayRejectsIneligibleStatusesNotFoundAndInvalidInput(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	svc := &PaymentService{entClient: client}
+
+	_, err := svc.AdminManualPayOrder(ctx, 999999, AdminManualPayInput{})
+	require.Error(t, err)
+	require.Equal(t, "NOT_FOUND", infraerrors.Reason(err))
+
+	disallowed := []string{
+		OrderStatusPaid,
+		OrderStatusRecharging,
+		OrderStatusCompleted,
+		OrderStatusRefundRequested,
+		OrderStatusRefunding,
+		OrderStatusRefundPending,
+		OrderStatusPartiallyRefunded,
+		OrderStatusRefunded,
+		OrderStatusRefundFailed,
+	}
+	for _, status := range disallowed {
+		t.Run("status_"+status, func(t *testing.T) {
+			_, order := createManualPayBalanceOrder(t, ctx, client, status, nil, "")
+			got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{Operator: "admin:1"})
+			require.Nil(t, got)
+			require.Error(t, err)
+			require.Equal(t, "INVALID_STATUS", infraerrors.Reason(err))
+
+			reloaded, getErr := client.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, getErr)
+			require.Equal(t, status, reloaded.Status)
+		})
+	}
+
+	t.Run("corrupt_pending_with_paid_at", func(t *testing.T) {
+		paidAt := time.Now().Add(-time.Minute)
+		_, order := createManualPayBalanceOrder(t, ctx, client, OrderStatusPending, &paidAt, "")
+		got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{})
+		require.Nil(t, got)
+		require.Error(t, err)
+		require.Equal(t, "INVALID_STATUS", infraerrors.Reason(err))
+	})
+
+	t.Run("reason_exceeds_500_runes", func(t *testing.T) {
+		_, order := createManualPayBalanceOrder(t, ctx, client, OrderStatusPending, nil, "")
+		got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{
+			Reason: strings.Repeat("注", MaxAdminManualPayReasonLength+1),
+		})
+		require.Nil(t, got)
+		require.Error(t, err)
+		require.Equal(t, "INVALID_INPUT", infraerrors.Reason(err))
+
+		reloaded, getErr := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, getErr)
+		require.Equal(t, OrderStatusPending, reloaded.Status)
+		require.Nil(t, reloaded.PaidAt)
+	})
+}
+
+func TestAdminManualPayRejectsUnsupportedOrderTypeAndMissingSubscriptionInfoBeforeMutation(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	svc := &PaymentService{entClient: client}
+
+	t.Run("unsupported_order_type", func(t *testing.T) {
+		_, order := createManualPayBalanceOrder(t, ctx, client, OrderStatusPending, nil, "")
+		order, err := client.PaymentOrder.UpdateOneID(order.ID).SetOrderType("unsupported_type").Save(ctx)
+		require.NoError(t, err)
+
+		got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{})
+		require.Nil(t, got)
+		require.Error(t, err)
+		require.Equal(t, "INVALID_ORDER_TYPE", infraerrors.Reason(err))
+
+		reloaded, getErr := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, getErr)
+		require.Equal(t, OrderStatusPending, reloaded.Status)
+		require.Nil(t, reloaded.PaidAt)
+	})
+
+	t.Run("missing_subscription_group_id", func(t *testing.T) {
+		order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusPending, time.Now())
+		order, err := client.PaymentOrder.UpdateOneID(order.ID).
+			ClearPaidAt().
+			ClearSubscriptionGroupID().
+			Save(ctx)
+		require.NoError(t, err)
+
+		got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{})
+		require.Nil(t, got)
+		require.Error(t, err)
+		require.Equal(t, "INVALID_STATUS", infraerrors.Reason(err))
+
+		reloaded, getErr := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, getErr)
+		require.Equal(t, OrderStatusPending, reloaded.Status)
+		require.Nil(t, reloaded.PaidAt)
+	})
+
+	t.Run("missing_subscription_days", func(t *testing.T) {
+		order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusPending, time.Now())
+		order, err := client.PaymentOrder.UpdateOneID(order.ID).
+			ClearPaidAt().
+			ClearSubscriptionDays().
+			Save(ctx)
+		require.NoError(t, err)
+
+		got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{})
+		require.Nil(t, got)
+		require.Error(t, err)
+		require.Equal(t, "INVALID_STATUS", infraerrors.Reason(err))
+
+		reloaded, getErr := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, getErr)
+		require.Equal(t, OrderStatusPending, reloaded.Status)
+		require.Nil(t, reloaded.PaidAt)
+	})
+}
+
+func TestAdminManualPayFulfillmentFailureRemainsPaidAndRetryable(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+
+	order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusPending, time.Now())
+	order, err := client.PaymentOrder.UpdateOneID(order.ID).
+		ClearPaidAt().
+		SetPaymentTradeNo("").
+		Save(ctx)
+	require.NoError(t, err)
+
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 7, Status: "inactive", SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	svc := &PaymentService{
+		entClient:       client,
+		groupRepo:       groupRepo,
+		subscriptionSvc: NewSubscriptionService(groupRepo, subRepo, nil, nil, nil),
+	}
+
+	got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{Operator: "admin:3", Reason: "first attempt"})
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "inactive")
+
+	failedOrder, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusFailed, failedOrder.Status)
+	require.NotNil(t, failedOrder.PaidAt)
+	require.NotNil(t, failedOrder.FailedReason)
+	savedPaidAt := *failedOrder.PaidAt
+
+	// Activate group and retry via RetryFulfillment -> should complete cleanly.
+	groupRepo.group.Status = payment.EntityStatusActive
+	require.NoError(t, svc.RetryFulfillment(ctx, order.ID))
+
+	completed, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, completed.Status)
+	require.NotNil(t, completed.PaidAt)
+	require.True(t, completed.PaidAt.Equal(savedPaidAt))
+	require.Equal(t, 1, subRepo.createCalls)
+}
+
+func TestAdminManualPayLateWebhookIsIdempotentNoOp(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+
+	user, order := createManualPayBalanceOrder(t, ctx, client, OrderStatusPending, nil, "")
+	credited := 0.0
+	userRepo := &mockUserRepo{getByIDUser: &User{ID: user.ID, Balance: 0}}
+	userRepo.updateBalanceFn = func(_ context.Context, _ int64, amount float64) error {
+		credited += amount
+		return nil
+	}
+	redeemRepo := &paymentFulfillmentRedeemRepo{}
+	redeemService := NewRedeemService(redeemRepo, userRepo, nil, &paymentFulfillmentRedeemCacheStub{}, nil, client, nil, nil)
+	svc := &PaymentService{entClient: client, redeemService: redeemService, userRepo: userRepo}
+
+	got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{Operator: "admin:5"})
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, got.Status)
+	require.InDelta(t, order.Amount, credited, 1e-8)
+
+	// Late webhook arrives for the already manually-paid order.
+	err = svc.HandlePaymentNotification(ctx, &payment.PaymentNotification{
+		TradeNo: "late-alipay-trade",
+		OrderID: order.OutTradeNo,
+		Amount:  order.PayAmount,
+		Status:  payment.NotificationStatusSuccess,
+	}, payment.TypeAlipay)
+	require.NoError(t, err)
+	require.InDelta(t, order.Amount, credited, 1e-8, "late webhook must not double-credit")
+	require.Len(t, redeemRepo.useCalls, 1)
+}
+
+func TestAdminManualPayConcurrentStatusChangeReturnsConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+		paid   bool
+	}{
+		{name: "unpaid_pending_race", status: OrderStatusPending, paid: false},
+		{name: "already_paid_failed_race", status: OrderStatusFailed, paid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := newPaymentConfigServiceTestClient(t)
+			var paidAt *time.Time
+			if tc.paid {
+				ts := time.Now().Add(-time.Hour)
+				paidAt = &ts
+			}
+			_, order := createManualPayBalanceOrder(t, ctx, client, tc.status, paidAt, "")
+
+			raced := false
+			client.PaymentOrder.Use(hook.On(func(next dbent.Mutator) dbent.Mutator {
+				return dbent.MutateFunc(func(ctx context.Context, m dbent.Mutation) (dbent.Value, error) {
+					if !raced {
+						raced = true
+						_, execErr := client.ExecContext(ctx, "UPDATE payment_orders SET status = ? WHERE id = ?", OrderStatusCompleted, order.ID)
+						require.NoError(t, execErr)
+					}
+					return next.Mutate(ctx, m)
+				})
+			}, dbent.OpUpdate))
+
+			svc := &PaymentService{entClient: client}
+			got, err := svc.AdminManualPayOrder(ctx, order.ID, AdminManualPayInput{Operator: "admin:1"})
+			require.Nil(t, got)
+			require.Error(t, err)
+			require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+		})
+	}
 }

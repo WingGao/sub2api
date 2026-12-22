@@ -146,6 +146,13 @@ func TestPromptAuditMutationAuditRoutesHaveStableActionsAndOmitBodies(t *testing
 	}
 }
 
+func TestAdminManualPayAuditActionOverride(t *testing.T) {
+	route := "POST /api/v1/admin/payment/orders/:id/manual-pay"
+	require.Equal(t, "admin.payment.orders.manual_pay", auditActionOverrides[route])
+	_, omitted := auditBodyOmittedRoutes[route]
+	require.False(t, omitted)
+}
+
 func TestPasskeyLoginAuditUsesCanonicalLoginActionAndOmitsCredentialBody(t *testing.T) {
 	route := "POST /api/v1/auth/passkey/login/finish"
 	require.Equal(t, service.AuditActionLogin, auditActionOverrides[route])
